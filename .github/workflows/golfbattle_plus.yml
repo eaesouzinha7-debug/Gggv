@@ -1,0 +1,442 @@
+name: build-golfbattle-plus
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps
+        run: brew install dpkg ldid cmake ninja
+
+      - name: Install Theos
+        run: |
+          export THEOS=$HOME/theos
+          git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
+          mkdir -p $THEOS/sdks
+          curl -L https://github.com/theos/sdks/archive/master.zip -o /tmp/sdks.zip
+          unzip -q /tmp/sdks.zip -d /tmp
+          mv /tmp/sdks-master/* $THEOS/sdks/
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
+          echo "$THEOS/bin" >> $GITHUB_PATH
+
+      - name: Build Dobby
+        run: |
+          git clone --depth 1 --recursive https://github.com/jmpews/Dobby.git /tmp/Dobby
+          cd /tmp/Dobby && mkdir build-ios && cd build-ios
+          cmake .. -G Ninja -DCMAKE_TOOLCHAIN_FILE=../cmake/ios.toolchain.cmake -DPLATFORM=OS64 -DCMAKE_BUILD_TYPE=Release
+          ninja
+          mkdir -p $GITHUB_WORKSPACE/vendor
+          find /tmp/Dobby/build-ios -name "libdobby.a" | head -1 | xargs -I{} cp {} $GITHUB_WORKSPACE/vendor/
+          find /tmp/Dobby -name "dobby.h" | head -1 | xargs -I{} cp {} $GITHUB_WORKSPACE/vendor/
+
+      - name: Write project files
+        run: |
+          cat > Makefile <<'EOF'
+          ARCHS = arm64
+          TARGET = iphone:clang:latest:15.0
+          INSTALL_TARGET_PROCESSES = golfbattle
+          TWEAK_NAME = golfcheat
+          golfcheat_FILES = main.mm
+          golfcheat_CFLAGS = -fobjc-arc -Ivendor -I.
+          golfcheat_OBJCFLAGS = -fobjc-arc -Ivendor -I.
+          golfcheat_FRAMEWORKS = Foundation UIKit
+          golfcheat_LDFLAGS = -Lvendor -ldobby
+          include $(THEOS)/makefiles/common.mk
+          include $(THEOS_MAKE_PATH)/tweak.mk
+          EOF
+          cat > control <<'EOF'
+          Package: com.lunar.golfcheat
+          Name: GolfCheat
+          Version: 2.0.0
+          Architecture: iphoneos-arm64
+          Description: Golf Battle il2cpp field-write cheat
+          Maintainer: lunar
+          Author: lunar
+          Section: Tweaks
+          Depends: mobilesubstrate
+          EOF
+          cat > golfcheat.plist <<'EOF'
+          { Filter = { Bundles = ( "games.onebutton.golfbattle" ); }; }
+          EOF
+
+          cat > main.mm <<'MAINMM'
+          // language: Objective-C++ / C++, file: main.mm
+          // target: iOS 15+, arm64, Golf Battle 2.26.0 (games.onebutton.golfbattle, Unity 6000.3.12f1, il2cpp metadata v39)
+          // strategy: field read/write only (il2cpp_method_get_pointer absent), MethodInfo->methodPointer for hooks
+
+          #import <UIKit/UIKit.h>
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #include <dlfcn.h>
+          #include <string.h>
+          #include <sys/sysctl.h>
+          #include <sys/ptrace.h>
+          #include <mach-o/dyld.h>
+          #include "dobby.h"
+
+          #define LOG(fmt, ...) NSLog(@"[LN] " fmt, ##__VA_ARGS__)
+
+          struct field_target {
+              const char* klass;
+              const char* field;
+              int64_t     value;
+              const char* label;
+          };
+          static field_target g_targets[] = {
+              {"FortuneShotManager", "SecsUntilNextFreeFortuneShot", 0, "FortuneShot cooldown -> 0"},
+              {"FortuneShotManager", "ContinueCost",                  0, "FortuneShot continue cost -> 0"},
+              {"PachinkoManager",    "RefreshGolden",                 1, "Pachinko golden refresh"},
+              {"PachinkoManager",    "isGoldenPrize",                 1, "Pachinko golden prize"},
+          };
+
+          static struct {
+              bool diag_mode       = true;
+              bool chest_instant   = false;
+              bool fortune_free    = false;
+              bool pachinko_golden = false;
+              bool collections_x10 = false;
+          } g_feat;
+
+          namespace il2 {
+              typedef void*  (*domain_get_t)();
+              typedef void** (*domain_get_assemblies_t)(void*, size_t*);
+              typedef void*  (*assembly_get_image_t)(void*);
+              typedef void*  (*image_get_name_t)(void*);
+              typedef size_t (*image_get_class_count_t)(void*);
+              typedef void*  (*image_get_class_t)(void*, size_t);
+              typedef void*  (*class_from_name_t)(void*, const char*, const char*);
+              typedef void*  (*class_get_name_t)(void*);
+              typedef void*  (*class_get_field_from_name_t)(void*, const char*);
+              typedef void*  (*class_get_method_from_name_t)(void*, const char*, int);
+              typedef void*  (*field_get_name_t)(void*);
+              typedef size_t (*field_get_offset_t)(void*);
+              typedef void   (*field_get_value_t)(void*, void*, void*);
+              typedef void   (*field_set_value_t)(void*, void*, void*);
+              typedef void   (*field_static_get_value_t)(void*, void*);
+              typedef void   (*field_static_set_value_t)(void*, void*);
+              typedef const char* (*method_get_name_t)(void*);
+              typedef int    (*method_get_param_count_t)(void*);
+              typedef void*  (*runtime_invoke_t)(void*, void*, void**, void**);
+
+              static domain_get_t                  domain_get;
+              static domain_get_assemblies_t       domain_get_assemblies;
+              static assembly_get_image_t          assembly_get_image;
+              static image_get_name_t              image_get_name;
+              static image_get_class_count_t       image_get_class_count;
+              static image_get_class_t             image_get_class;
+              static class_from_name_t             class_from_name;
+              static class_get_name_t              class_get_name;
+              static class_get_field_from_name_t   class_get_field_from_name;
+              static class_get_method_from_name_t  class_get_method_from_name;
+              static field_get_name_t              field_get_name;
+              static field_get_offset_t            field_get_offset;
+              static field_get_value_t             field_get_value;
+              static field_set_value_t             field_set_value;
+              static field_static_get_value_t      field_static_get_value;
+              static field_static_set_value_t      field_static_set_value;
+              static method_get_name_t             method_get_name;
+              static method_get_param_count_t      method_get_param_count;
+              static runtime_invoke_t              runtime_invoke;
+
+              static bool init() {
+                  domain_get                 = (domain_get_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+                  domain_get_assemblies      = (domain_get_assemblies_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
+                  assembly_get_image         = (assembly_get_image_t)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
+                  image_get_name             = (image_get_name_t)dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
+                  image_get_class_count      = (image_get_class_count_t)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
+                  image_get_class            = (image_get_class_t)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
+                  class_from_name            = (class_from_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
+                  class_get_name             = (class_get_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
+                  class_get_field_from_name  = (class_get_field_from_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_field_from_name");
+                  class_get_method_from_name = (class_get_method_from_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
+                  field_get_name             = (field_get_name_t)dlsym(RTLD_DEFAULT, "il2cpp_field_get_name");
+                  field_get_offset           = (field_get_offset_t)dlsym(RTLD_DEFAULT, "il2cpp_field_get_offset");
+                  field_get_value            = (field_get_value_t)dlsym(RTLD_DEFAULT, "il2cpp_field_get_value");
+                  field_set_value            = (field_set_value_t)dlsym(RTLD_DEFAULT, "il2cpp_field_set_value");
+                  field_static_get_value     = (field_static_get_value_t)dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
+                  field_static_set_value     = (field_static_set_value_t)dlsym(RTLD_DEFAULT, "il2cpp_field_static_set_value");
+                  method_get_name            = (method_get_name_t)dlsym(RTLD_DEFAULT, "il2cpp_method_get_name");
+                  method_get_param_count     = (method_get_param_count_t)dlsym(RTLD_DEFAULT, "il2cpp_method_get_param_count");
+                  runtime_invoke             = (runtime_invoke_t)dlsym(RTLD_DEFAULT, "il2cpp_runtime_invoke");
+                  return domain_get && domain_get_assemblies && assembly_get_image
+                      && class_from_name && class_get_field_from_name
+                      && field_static_get_value && field_static_set_value;
+              }
+          }
+
+          static void* find_class_simple(const char* name) {
+              if (!il2::domain_get) return nullptr;
+              void* domain = il2::domain_get();
+              size_t n = 0;
+              void** asms = il2::domain_get_assemblies(domain, &n);
+              for (size_t i = 0; i < n; i++) {
+                  void* img = il2::assembly_get_image(asms[i]);
+                  if (!img) continue;
+                  size_t cc = il2::image_get_class_count(img);
+                  for (size_t c = 0; c < cc; c++) {
+                      void* k = il2::image_get_class(img, c);
+                      if (!k) continue;
+                      const char* kn = (const char*)il2::class_get_name(k);
+                      if (kn && strcmp(kn, name) == 0) return k;
+                  }
+              }
+              return nullptr;
+          }
+
+          static void* method_pointer(void* method_info) {
+              if (!method_info) return nullptr;
+              return *(void**)method_info;
+          }
+
+          static const char* jb_paths[] = {
+              "/Applications/Cydia.app", "/Library/MobileSubstrate",
+              "/Library/MobileSubstrate/DynamicLibraries",
+              "/Library/MobileSubstrate/DynamicLibraries/FridaGadget.dylib",
+              "/Library/MobileSubstrate/DynamicLibraries/SSLKillSwitch.dylib",
+              "/Library/MobileSubstrate/DynamicLibraries/SSLKillSwitch2.dylib",
+              "/Library/MobileSubstrate/MobileSubstrate.dylib",
+              "/private/jailbreak.txt", "/private/var/lib/cydia",
+              "/usr/bin/frida-server", "/usr/lib/frida/frida-agent.dylib",
+              "/usr/lib/libjailbreak.dylib", "/usr/sbin/frida-server",
+              "/var/lib/cydia", "/var/jb", "/var/lib/dpkg",
+              "/bin/bash", "/usr/sbin/sshd", "/etc/apt", "/private/var/lib/apt",
+          };
+
+          static int (*orig_stat)(const char*, struct stat*) = nullptr;
+          static int hook_stat(const char* path, struct stat* buf) {
+              if (path) for (auto p : jb_paths) if (strcmp(path, p) == 0) return -1;
+              return orig_stat(path, buf);
+          }
+
+          static int (*orig_access)(const char*, int) = nullptr;
+          static int hook_access(const char* path, int mode) {
+              if (path) for (auto p : jb_paths) if (strcmp(path, p) == 0) return -1;
+              return orig_access(path, mode);
+          }
+
+          static int (*orig_ptrace)(int, pid_t, caddr_t, int) = nullptr;
+          static int hook_ptrace(int req, pid_t pid, caddr_t addr, int data) {
+              if (req == PT_DENY_ATTACH) return 0;
+              return orig_ptrace(req, pid, addr, data);
+          }
+
+          static int (*orig_sysctl)(int*, u_int, void*, size_t*, void*, size_t) = nullptr;
+          static int hook_sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
+              return orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+          }
+
+          static char* (*orig_getenv)(const char*) = nullptr;
+          static char* hook_getenv(const char* n) {
+              if (n && strcmp(n, "DYLD_INSERT_LIBRARIES") == 0) return nullptr;
+              return orig_getenv(n);
+          }
+
+          static uint32_t (*orig_dyld_image_count)() = nullptr;
+          static uint32_t hook_dyld_image_count() {
+              return orig_dyld_image_count();
+          }
+
+          static void install_anticheat_bypass() {
+              DobbyHook((void*)stat,    (void*)hook_stat,    (void**)&orig_stat);
+              DobbyHook((void*)access,  (void*)hook_access,  (void**)&orig_access);
+              DobbyHook((void*)ptrace,  (void*)hook_ptrace,  (void**)&orig_ptrace);
+              DobbyHook((void*)sysctl,  (void*)hook_sysctl,  (void**)&orig_sysctl);
+              DobbyHook((void*)getenv,  (void*)hook_getenv,  (void**)&orig_getenv);
+              DobbyHook((void*)_dyld_image_count, (void*)hook_dyld_image_count, (void**)&orig_dyld_image_count);
+              LOG("anti-cheat bypass installed");
+          }
+
+          static void run_diagnostics() {
+              if (!il2::init()) { LOG("il2cpp init FAILED"); return; }
+              LOG("=== DIAG START ===");
+
+              const char* candidates[] = {
+                  "FortuneShotManager", "PachinkoManager", "ChestManager",
+                  "TimedChest", "ChestConfig", "GolfCollectionsManager",
+                  "CollectionsManager", "GolfCollectionsDataHolder",
+              };
+              for (auto cn : candidates) {
+                  void* k = find_class_simple(cn);
+                  LOG("class %-32s -> %p", cn, k);
+                  if (!k) continue;
+                  for (auto& t : g_targets) {
+                      if (strcmp(t.klass, cn) != 0) continue;
+                      void* f = il2::class_get_field_from_name(k, t.field);
+                      if (!f) { LOG("  field %-36s -> NOT FOUND", t.field); continue; }
+                      size_t off = il2::field_get_offset(f);
+                      int64_t v = 0;
+                      il2::field_static_get_value(f, &v);
+                      LOG("  field %-36s off=0x%zx val=%lld", t.field, off, (long long)v);
+                  }
+              }
+
+              void* fsm = find_class_simple("FortuneShotManager");
+              if (fsm) {
+                  void* m = il2::class_get_method_from_name(fsm, "Update", 0);
+                  if (m) {
+                      void* mp = method_pointer(m);
+                      LOG("probe MethodInfo=%p methodPointer=%p", m, mp);
+                      uintptr_t base = (uintptr_t)_dyld_get_image_header(0);
+                      uintptr_t hp   = (uintptr_t)_dyld_get_image_header(
+                          (uint32_t)_dyld_image_count() - 1);
+                      LOG("dyld base=%p range=[%p, %p]", (void*)base,
+                          (void*)base, (void*)hp);
+                  }
+              }
+              LOG("=== DIAG END ===");
+          }
+
+          static void apply_chest_instant() {
+              void* k = find_class_simple("TimedChest");
+              if (!k) { LOG("TimedChest missing"); return; }
+              const char* fields[] = { "OpenedTimedChests", "ChestSpeedUpTimer" };
+              for (auto f : fields) {
+                  void* fld = il2::class_get_field_from_name(k, f);
+                  if (!fld) continue;
+                  int64_t zero = 0;
+                  il2::field_static_set_value(fld, &zero);
+                  LOG("chest: %s -> 0", f);
+              }
+          }
+
+          static void apply_fortune_free() {
+              void* k = find_class_simple("FortuneShotManager");
+              if (!k) { LOG("FortuneShotManager missing"); return; }
+              const char* fields[] = { "SecsUntilNextFreeFortuneShot", "ContinueCost" };
+              for (auto f : fields) {
+                  void* fld = il2::class_get_field_from_name(k, f);
+                  if (!fld) continue;
+                  int64_t zero = 0;
+                  il2::field_static_set_value(fld, &zero);
+                  LOG("fortune: %s -> 0", f);
+              }
+          }
+
+          static void apply_pachinko_golden() {
+              void* k = find_class_simple("PachinkoManager");
+              if (!k) { LOG("PachinkoManager missing"); return; }
+              const char* fields[] = { "RefreshGolden", "isGoldenPrize" };
+              for (auto f : fields) {
+                  void* fld = il2::class_get_field_from_name(k, f);
+                  if (!fld) continue;
+                  int64_t one = 1;
+                  il2::field_static_set_value(fld, &one);
+                  LOG("pachinko: %s -> 1", f);
+              }
+          }
+
+          static void apply_collections_mult() {
+              void* k = find_class_simple("GolfCollectionsManager");
+              if (!k) k = find_class_simple("CollectionsManager");
+              if (!k) { LOG("CollectionsManager missing"); return; }
+              void* fld = il2::class_get_field_from_name(k, "CollectionsMultiplier");
+              if (!fld) return;
+              int64_t x10 = 10;
+              il2::field_static_set_value(fld, &x10);
+              LOG("collections: CollectionsMultiplier -> 10");
+          }
+
+          @interface LunarMenu : UIWindow
+          @property (nonatomic, strong) UIButton* toggle;
+          @property (nonatomic, strong) UIView*   panel;
+          @end
+
+          @implementation LunarMenu
+          - (instancetype)init {
+              if ((self = [super initWithFrame:UIScreen.mainScreen.bounds])) {
+                  self.windowLevel = UIWindowLevelAlert + 1;
+                  self.backgroundColor = UIColor.clearColor;
+
+                  self.toggle = [UIButton buttonWithType:UIButtonTypeSystem];
+                  self.toggle.frame = CGRectMake(20, 100, 56, 56);
+                  self.toggle.layer.cornerRadius = 28;
+                  self.toggle.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+                  [self.toggle setTitle:@"L" forState:UIControlStateNormal];
+                  [self.toggle setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+                  self.toggle.titleLabel.font = [UIFont boldSystemFontOfSize:22];
+                  [self.toggle addTarget:self action:@selector(togglePanel)
+                        forControlEvents:UIControlEventTouchUpInside];
+                  [self addSubview:self.toggle];
+
+                  self.panel = [[UIView alloc] initWithFrame:CGRectMake(20, 170, 260, 340)];
+                  self.panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.88];
+                  self.panel.layer.cornerRadius = 12;
+                  self.panel.hidden = YES;
+                  [self addSubview:self.panel];
+
+                  NSArray* items = @[
+                      @[@"Instant Chest",   @"chest_instant"],
+                      @[@"Fortune Free",    @"fortune_free"],
+                      @[@"Pachinko Golden", @"pachinko_golden"],
+                      @[@"Collections x10", @"collections_x10"],
+                  ];
+                  CGFloat y = 15;
+                  for (NSArray* it in items) {
+                      UILabel* lbl = [[UILabel alloc] initWithFrame:CGRectMake(15, y, 170, 40)];
+                      lbl.text = it[0];
+                      lbl.textColor = UIColor.whiteColor;
+                      lbl.font = [UIFont systemFontOfSize:14];
+                      [self.panel addSubview:lbl];
+
+                      UISwitch* sw = [[UISwitch alloc] initWithFrame:CGRectMake(190, y + 5, 51, 31)];
+                      sw.onTintColor = [UIColor colorWithRed:0.4 green:0.7 blue:1 alpha:1];
+                      sw.tag = 1000 + [items indexOfObject:it];
+                      [sw addTarget:self action:@selector(switchChanged:)
+                           forControlEvents:UIControlEventValueChanged];
+                      [self.panel addSubview:sw];
+                      y += 55;
+                  }
+              }
+              return self;
+          }
+          - (void)togglePanel { self.panel.hidden = !self.panel.hidden; }
+          - (void)switchChanged:(UISwitch*)sw {
+              BOOL on = sw.isOn;
+              switch (sw.tag - 1000) {
+                  case 0: g_feat.chest_instant   = on; if (on) apply_chest_instant(); break;
+                  case 1: g_feat.fortune_free    = on; if (on) apply_fortune_free(); break;
+                  case 2: g_feat.pachinko_golden = on; if (on) apply_pachinko_golden(); break;
+                  case 3: g_feat.collections_x10 = on; if (on) apply_collections_mult(); break;
+              }
+          }
+          @end
+
+          __attribute__((constructor))
+          static void on_load() {
+              LOG("constructor start");
+              install_anticheat_bypass();
+              LOG("constructor done, waiting for Unity runtime");
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC),
+                  dispatch_get_main_queue(), ^{
+                  run_diagnostics();
+                  static LunarMenu* menu = nil;
+                  menu = [[LunarMenu alloc] init];
+                  menu.hidden = NO;
+                  LOG("menu shown");
+              });
+          }
+          MAINMM
+
+      - name: Build tweak
+        run: |
+          make clean || true
+          make package FINALPACKAGE=1
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          find .theos -name "golfcheat.dylib" -exec cp {} out/ \;
+          find packages -name "*.deb" -exec cp {} out/ \;
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: golfbattle-plus-build
+          path: out/
